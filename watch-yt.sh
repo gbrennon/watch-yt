@@ -77,6 +77,7 @@ watch_video() {
     local url=$1
     local is_live
     local stream_url
+    local -a stream_urls
     local video_file=''
 
     is_live=$(yt-dlp --proxy http://127.0.0.1:38888 --no-update --no-playlist \
@@ -84,15 +85,21 @@ watch_video() {
 
     if [ "$is_live" = 'True' ]; then
         echo 'Fetching live video stream...'
-        stream_url=$(yt-dlp --proxy http://127.0.0.1:38888 --no-update --no-playlist \
-            -g "$url" 2>/dev/null | head -1)
-        if [ -z "$stream_url" ]; then
+        mapfile -t stream_urls < <(yt-dlp --proxy http://127.0.0.1:38888 \
+            --no-update --no-playlist \
+            -f 'bestvideo[height<=720]+bestaudio/best' -g "$url" 2>/dev/null)
+        if [ "${#stream_urls[@]}" -eq 0 ] || [ -z "${stream_urls[0]}" ]; then
             echo 'Failed to extract live stream URL' >&2
             return 1
         fi
 
         echo 'Starting MPV video...'
-        mpv --really-quiet "$stream_url" 2>/dev/null
+        if [ "${#stream_urls[@]}" -gt 1 ]; then
+            mpv --really-quiet --audio-file="${stream_urls[1]}" \
+                "${stream_urls[0]}" 2>/dev/null
+        else
+            mpv --really-quiet "${stream_urls[0]}" 2>/dev/null
+        fi
         return
     fi
 
