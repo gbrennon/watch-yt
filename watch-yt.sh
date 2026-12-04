@@ -4,12 +4,17 @@
 usage() {
     cat <<'EOF'
 Usage: watch-yt VIDEO_ID [video|audio]
+       watch-yt QUEUE_FILE [video|audio]
        watch-yt help
 
 Arguments:
-  VIDEO_ID  YouTube video ID.
-  video     Play video (default).
-  audio     Play audio only.
+  VIDEO_ID    YouTube video ID.
+  QUEUE_FILE  File containing one YouTube video ID per line.
+  video       Play video (default).
+  audio       Play audio only.
+
+Queue files ignore blank lines and lines beginning with '#'. Non-livestream
+videos are downloaded before playback. Failed downloads are skipped.
 
 Help:
   -h, --help, help  Show this help message.
@@ -86,6 +91,151 @@ watch_video() {
     mpv --really-quiet "$video_file" 2>/dev/null
 }
 
+read_queue_file() {
+    local queue_file=$1
+    local line
+    local found=0
+
+    if [ ! -r "$queue_file" ]; then
+        echo "Unable to read queue file: $queue_file" >&2
+        return 1
+    fi
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        if [ -z "$line" ] || [ "${line:0:1}" = '#' ]; then
+            continue
+        fi
+        printf '%s\n' "$line"
+        found=1
+    done < "$queue_file"
+
+    if [ "$found" -eq 0 ]; then
+        echo "Queue file has no video IDs: $queue_file" >&2
+        return 1
+    fi
+}
+
+queue_entry_is_live() {
+    local url=$1
+    yt-dlp --proxy http://127.0.0.1:38888 --no-update --no-playlist \
+        --print '%(is_live)s' --skip-download "$url" 2>/dev/null | tail -1
+}
+
+queue_download() {
+    local url=$1
+    local output=$2
+    local mode=$3
+
+    if [ "$mode" = 'audio' ]; then
+        yt-dlp --proxy http://127.0.0.1:38888 --no-update --no-playlist \
+            -f 'bestaudio/best' -o "$output" "$url"
+    else
+        yt-dlp --proxy http://127.0.0.1:38888 --no-update --no-playlist \
+            -f 'best[height<=720][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]' \
+            -o "$output" "$url"
+    fi
+}
+
+prepare_queue() {
+    local queue_file=$1
+    local workspace=$2
+    local mode=${3:-video}
+    local ids_output
+    local id
+    local index=0
+    local url
+    local is_live
+    local output
+
+    if ! ids_output=$(read_queue_file "$queue_file"); then
+        return 1
+    fi
+
+    QUEUE_IDS=()
+    QUEUE_URLS=()
+    QUEUE_KINDS=()
+    QUEUE_PATHS=()
+
+    while IFS= read -r id; do
+        url="https://www.youtube.com/watch?v=$id"
+        is_live=$(queue_entry_is_live "$url")
+        if [ -z "$is_live" ]; then
+            echo "Failed to inspect video: $id" >&2
+            index=$((index + 1))
+            continue
+        fi
+        if [ "$is_live" = 'True' ]; then
+            QUEUE_IDS+=("$id")
+            QUEUE_URLS+=("$url")
+            QUEUE_KINDS+=(live)
+            QUEUE_PATHS+=('')
+            index=$((index + 1))
+            continue
+        fi
+
+        output="$workspace/$index.mp4"
+        echo "Downloading video $id through proxy..."
+        if ! queue_download "$url" "$output" "$mode"; then
+            echo "Failed to download video: $id" >&2
+            index=$((index + 1))
+            continue
+        fi
+
+        QUEUE_IDS+=("$id")
+        QUEUE_URLS+=("$url")
+        QUEUE_KINDS+=(file)
+        QUEUE_PATHS+=("$output")
+        index=$((index + 1))
+    done <<< "$ids_output"
+}
+
+play_queue() {
+    local index
+    local path
+    local url
+    local mode=$1
+
+    for index in "${!QUEUE_IDS[@]}"; do
+        path=${QUEUE_PATHS[$index]}
+        url=${QUEUE_URLS[$index]}
+        if [ "${QUEUE_KINDS[$index]}" = live ]; then
+            if [ "$mode" = audio ]; then
+                watch_audio "$url" || true
+            else
+                watch_video "$url" || true
+            fi
+            continue
+        fi
+
+        if [ "$mode" = audio ]; then
+            echo "Starting MPV audio..."
+            mpv --really-quiet --no-video "$path" --audio-channels=2 2>/dev/null || true
+        else
+            echo 'Starting MPV video...'
+            mpv --really-quiet "$path" 2>/dev/null || true
+        fi
+    done
+}
+
+watch_queue() {
+    local queue_file=$1
+    local mode=$2
+    local workspace
+
+    workspace=$(mktemp -d)
+    cleanup_queue() {
+        rm -rf "$workspace"
+    }
+    trap cleanup_queue INT TERM EXIT
+
+    if ! prepare_queue "$queue_file" "$workspace" "$mode"; then
+        return 1
+    fi
+    play_queue "$mode"
+}
+
 main() {
     local video_id
     local mode
@@ -128,8 +278,12 @@ main() {
     esac
 
     start_proxy
-    url="https://www.youtube.com/watch?v=$video_id"
+    if [ -f "$video_id" ]; then
+        watch_queue "$video_id" "$mode"
+        return $?
+    fi
 
+    url="https://www.youtube.com/watch?v=$video_id"
     if [ "$mode" = 'audio' ]; then
         watch_audio "$url"
     else
@@ -137,4 +291,6 @@ main() {
     fi
 }
 
-main "$@"
+if [ "${WATCH_YT_NO_MAIN:-0}" -ne 1 ]; then
+    main "$@"
+fi
