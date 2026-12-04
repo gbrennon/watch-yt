@@ -27,6 +27,23 @@ run_parser_tests() {
     fi
 }
 
+run_inline_tests() {
+    ids=$(mktemp)
+    WATCH_YT_NO_MAIN=1 source "$SCRIPT" || true
+    mode=$(parse_inline_arguments "$ids" one two three) || fail 'inline parser rejected IDs'
+    assert_eq "$mode" video
+    assert_eq "$(cat "$ids")" $'one\ntwo\nthree'
+
+    mode=$(parse_inline_arguments "$ids" one two audio) || fail 'inline audio parser failed'
+    assert_eq "$mode" audio
+    assert_eq "$(cat "$ids")" $'one\ntwo'
+
+    if parse_inline_arguments "$ids" >/dev/null 2>&1; then
+        fail 'inline parser accepted no IDs'
+    fi
+    rm -f "$ids"
+}
+
 run_metadata_tests() {
     fake_bin=$(mktemp -d)
     cat > "$fake_bin/yt-dlp" <<'EOF'
@@ -122,6 +139,54 @@ EOF
     rm -rf "$fake_bin" "$workspace" "$queue" "$log"
 }
 
+run_inline_cli_tests() {
+    fake_bin=$(mktemp -d)
+    log=$(mktemp)
+    cat > "$fake_bin/ss" <<'EOF'
+#!/bin/bash
+printf 'LISTEN 0 0 127.0.0.1:38888\n'
+EOF
+    cat > "$fake_bin/yt-dlp" <<'EOF'
+#!/bin/bash
+if printf '%s\n' "$@" | grep -q -- '--print'; then
+    printf 'False\n'
+    exit 0
+fi
+output=''
+previous=''
+for argument in "$@"; do
+    if [ "$previous" = '-o' ]; then output=$argument; break; fi
+    previous=$argument
+done
+touch "$output"
+EOF
+    cat > "$fake_bin/mpv" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+EOF
+    chmod +x "$fake_bin/ss" "$fake_bin/yt-dlp" "$fake_bin/mpv"
+
+    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" --inline first-id second-id \
+        || fail 'inline CLI dispatch failed'
+    [ "$(wc -l < "$log")" -eq 2 ] || fail 'inline queue did not play all items'
+    first_line=$(sed -n '1p' "$log")
+    second_line=$(sed -n '2p' "$log")
+    case "$first_line" in *'/0.mp4'*) ;; *) fail 'first inline ID played out of order' ;; esac
+    case "$second_line" in *'/1.mp4'*) ;; *) fail 'second inline ID played out of order' ;; esac
+
+    : > "$log"
+    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" --inline first-id second-id audio \
+        || fail 'inline audio dispatch failed'
+    grep -q -- '--no-video' "$log" || fail 'inline audio mode was not used'
+
+    set +e
+    PATH="$fake_bin:$PATH" bash "$SCRIPT" --inline >/dev/null 2>&1
+    status=$?
+    set -u
+    [ "$status" -eq 2 ] || fail 'empty inline queue returned wrong status'
+    rm -rf "$fake_bin" "$log"
+}
+
 run_cli_tests() {
     fake_bin=$(mktemp -d)
     log=$(mktemp)
@@ -160,16 +225,33 @@ EOF
     set -u
     [ "$status" -ne 0 ] || fail 'invalid mode was accepted'
     [ "$status" -eq 2 ] || fail 'invalid mode returned the wrong status'
+
+    missing_bin=$(mktemp -d)
+    ln -s "$(command -v yt-dlp)" "$missing_bin/yt-dlp"
+    ln -s "$(command -v ss)" "$missing_bin/ss"
+    ln -s "$(command -v mktemp)" "$missing_bin/mktemp"
+    set +e
+    PATH="$missing_bin" /bin/bash "$SCRIPT" test-id >/tmp/watch-yt-missing-cli.log 2>&1
+    status=$?
+    set -u
+    grep -q 'Required command not found: mpv' /tmp/watch-yt-missing-cli.log \
+        || fail 'missing CLI was not reported'
+    [ "$status" -eq 1 ] || fail 'missing CLI returned wrong status'
+    rm -rf "$missing_bin" /tmp/watch-yt-missing-cli.log
 }
 
 case "${1:-all}" in
     parser) run_parser_tests ;;
+    inline) run_inline_tests ;;
     metadata) run_metadata_tests ;;
     prefetch) run_prefetch_tests ;;
+    inline-cli) run_inline_cli_tests ;;
     playback|cli) "run_${1}_tests" ;;
     all)
         run_parser_tests
+        run_inline_tests
         run_metadata_tests
+        run_inline_cli_tests
         run_prefetch_tests
         run_playback_tests
         run_cli_tests
