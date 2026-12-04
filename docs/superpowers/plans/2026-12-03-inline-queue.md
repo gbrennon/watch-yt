@@ -16,6 +16,8 @@
 - Inline IDs preserve command-line order.
 - File queues, single IDs, livestreams, prefetching, and skip-on-failure behavior remain unchanged.
 - Temporary inline and downloaded files are removed on exit.
+- `yt-dlp`, `mpv`, `ss`, and `mktemp` are verified before use.
+- `systemctl` is verified only when the proxy needs to start.
 
 ---
 

@@ -5,11 +5,13 @@ usage() {
     cat <<'EOF'
 Usage: watch-yt VIDEO_ID [video|audio]
        watch-yt QUEUE_FILE [video|audio]
+       watch-yt --inline VIDEO_ID [VIDEO_ID ...] [video|audio]
        watch-yt help
 
 Arguments:
   VIDEO_ID    YouTube video ID.
   QUEUE_FILE  File containing one YouTube video ID per line.
+  --inline    Read video IDs from the remaining arguments.
   video       Play video (default).
   audio       Play audio only.
 
@@ -27,8 +29,26 @@ fail_usage() {
     return 2
 }
 
+require_cli() {
+    local cli=$1
+
+    if ! command -v "$cli" >/dev/null 2>&1; then
+        echo "Required command not found: $cli" >&2
+        return 1
+    fi
+}
+
+require_runtime_clis() {
+    local cli
+
+    for cli in yt-dlp mpv ss mktemp; do
+        require_cli "$cli" || return 1
+    done
+}
+
 start_proxy() {
     if ! ss -tlnp | grep -q 38888; then
+        require_cli systemctl || return 1
         echo 'Starting tinyproxy...'
         systemctl start tinyproxy
         sleep 1
@@ -89,6 +109,36 @@ watch_video() {
 
     echo 'Starting MPV video...'
     mpv --really-quiet "$video_file" 2>/dev/null
+}
+
+parse_inline_arguments() {
+    local output_file=$1
+    local mode=video
+    local argument
+    local last_argument
+    shift
+
+    if [ "$#" -eq 0 ]; then
+        echo 'Inline queue requires at least one video ID' >&2
+        return 1
+    fi
+
+    last_argument=${!#}
+    if [ "$last_argument" = video ] || [ "$last_argument" = audio ]; then
+        mode=$last_argument
+        set -- "${@:1:$(($# - 1))}"
+    fi
+
+    if [ "$#" -eq 0 ]; then
+        echo 'Inline queue requires at least one video ID' >&2
+        return 1
+    fi
+
+    : > "$output_file"
+    for argument in "$@"; do
+        printf '%s\n' "$argument" >> "$output_file"
+    done
+    printf '%s\n' "$mode"
 }
 
 read_queue_file() {
@@ -240,6 +290,8 @@ main() {
     local video_id
     local mode
     local url
+    local inline_queue
+    local status
 
     if [ "$#" -eq 0 ]; then
         fail_usage 'Missing VIDEO_ID argument'
@@ -247,6 +299,28 @@ main() {
     fi
 
     case "$1" in
+        --inline)
+            shift
+            require_cli mktemp || return 1
+            inline_queue=$(mktemp) || return 1
+            if ! mode=$(parse_inline_arguments "$inline_queue" "$@"); then
+                rm -f "$inline_queue"
+                fail_usage 'Invalid inline queue'
+                return $?
+            fi
+            if ! require_runtime_clis; then
+                rm -f "$inline_queue"
+                return 1
+            fi
+            start_proxy || {
+                rm -f "$inline_queue"
+                return 1
+            }
+            watch_queue "$inline_queue" "$mode"
+            status=$?
+            rm -f "$inline_queue"
+            return "$status"
+            ;;
         help|-h|--help)
             if [ "$#" -ne 1 ]; then
                 fail_usage "Unexpected argument: $2"
@@ -277,7 +351,10 @@ main() {
             ;;
     esac
 
-    start_proxy
+    if ! require_runtime_clis; then
+        return 1
+    fi
+    start_proxy || return 1
     if [ -f "$video_id" ]; then
         watch_queue "$video_id" "$mode"
         return $?

@@ -22,6 +22,8 @@ watch-yt VIDEO_ID [video|audio]
 - Failed downloads are reported and skipped.
 - Existing single-video and file-queue forms remain supported.
 - `--inline` without IDs, or with an invalid mode, returns a usage error.
+- Required CLIs are verified before use; `systemctl` is checked only when the
+  proxy needs to start.
 
 ## Implementation
 
