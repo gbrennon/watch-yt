@@ -3,22 +3,25 @@
 
 usage() {
     cat <<'EOF'
-Usage: watch-yt VIDEO_ID [video|audio]
-       watch-yt QUEUE_FILE [video|audio]
+Usage: watch-yt [--foreground] VIDEO_ID [video|audio]
+       watch-yt [--foreground] QUEUE_FILE [video|audio]
        watch-yt enqueue VIDEO_ID... [video|audio]
+       watch-yt [--foreground] --inline VIDEO_ID [VIDEO_ID ...] [video|audio]
        watch-yt help
 
 Arguments:
   VIDEO_ID    YouTube video ID.
   QUEUE_FILE  File containing one YouTube video ID per line.
   --inline    Read video IDs from the remaining arguments.
+  --foreground Run playback synchronously in the current terminal.
   enqueue    Download IDs and append them to the persistent queue.
   video       Play video (default).
   audio       Play audio only.
 
 Persistent queues use the per-user state directory and store each ID with its
-downloaded path. Start one with `watch-yt VIDEO_ID`; enqueue more IDs from
-another terminal:
+downloaded path. Playback detaches by default and prints its PID and log path.
+Use `--foreground` when the caller must wait for playback. Start one with
+`watch-yt VIDEO_ID`; enqueue more IDs from another terminal:
   watch-yt enqueue VIDEO_ID...
 Each ID is downloaded before it is added. Failed downloads are reported and
 skipped. The watcher follows the persistent queue until Ctrl-C. Explicit queue
@@ -588,13 +591,35 @@ watch_queue() {
     cleanup_queue
 }
 
+detach_playback() {
+    local log_dir
+    local log_file
+    local pid
+
+    log_dir="$(persistent_store_dir)/logs"
+    if ! mkdir -p "$log_dir"; then
+        echo "Unable to create watcher log directory: $log_dir" >&2
+        return 1
+    fi
+    log_file=$(mktemp "$log_dir/watcher-XXXXXX.log") || return 1
+    nohup "$0" --foreground "$@" > "$log_file" 2>&1 < /dev/null &
+    pid=$!
+    printf 'Started watcher PID %s\nLog: %s\n' "$pid" "$log_file"
+}
+
+
 main() {
     local video_id
     local mode
     local store_dir
     local inline_queue
     local status
+    local foreground=0
 
+    if [ "${1:-}" = '--foreground' ]; then
+        foreground=1
+        shift
+    fi
     if [ "$#" -eq 0 ]; then
         fail_usage 'Missing VIDEO_ID argument'
         return $?
@@ -613,6 +638,11 @@ main() {
             if ! mode=$(parse_inline_arguments "$inline_queue" "$@"); then
                 rm -f "$inline_queue"
                 fail_usage 'Invalid inline queue'
+                return $?
+            fi
+            if [ "$foreground" -eq 0 ]; then
+                rm -f "$inline_queue"
+                detach_playback --inline "$@"
                 return $?
             fi
             if ! require_runtime_clis; then
@@ -657,6 +687,11 @@ main() {
             return $?
             ;;
     esac
+    if [ "$foreground" -eq 0 ]; then
+        require_cli mktemp || return 1
+        detach_playback "$@"
+        return $?
+    fi
 
     if ! require_runtime_clis; then
         return 1

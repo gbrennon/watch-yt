@@ -16,6 +16,15 @@ watch-yt VIDEO_ID
 watch-yt VIDEO_ID audio
 ```
 
+Playback commands detach by default, print the watcher PID and log path, and
+return the terminal immediately. Use `--foreground` when the caller must wait:
+
+```bash
+watch-yt --foreground VIDEO_ID
+watch-yt --foreground --inline VIDEO_ID_1 VIDEO_ID_2
+```
+
+
 ## Persistent queue
 
 Start a persistent queue with an initial ID:
@@ -35,8 +44,8 @@ watch-yt enqueue VIDEO_ID audio
 Each enqueue command downloads its IDs before appending records containing the
 video IDs and downloaded file paths to the per-user store under
 `${XDG_STATE_HOME:-$HOME/.local/state}/watch-yt`. Failed downloads are skipped.
-The watcher follows the store until Ctrl-C. The enqueue command exits after its
-downloads finish.
+The watcher follows the store until Ctrl-C. The enqueue command remains
+synchronous and exits after its downloads finish.
 
 ## Watch a queue
 
@@ -54,7 +63,7 @@ Play the queue sequentially:
 
 ```bash
 watch-yt queue.txt
-watch-yt queue.txt audio
+watch-yt --foreground queue.txt audio
 ```
 
 Queue-file playback stays alive at the end of the current file so IDs can be
@@ -68,15 +77,19 @@ Append complete, newline-terminated IDs. New entries play after entries already
 queued. Failed metadata or downloads are reported and skipped, and later
 entries continue. Stop follow mode with Ctrl-C.
 
+The queue watcher itself is detached by default. Use `--foreground` to keep
+the queue watcher in the current terminal.
+
 
 Inline queues require the explicit `--inline` flag:
 
 ```bash
 watch-yt --inline VIDEO_ID_1 VIDEO_ID_2 VIDEO_ID_3
-watch-yt --inline VIDEO_ID_1 VIDEO_ID_2 audio
+watch-yt --foreground --inline VIDEO_ID_1 VIDEO_ID_2 audio
 ```
 
-Inline queues are one-shot: the process exits after all supplied IDs finish.
+Inline queues are one-shot: their detached watcher exits after all supplied
+IDs finish. Use `--foreground` to wait for that completion.
 
 Both queue forms use the same sequential playback behavior. Non-livestream
 videos are downloaded before playback starts. Livestreams are
