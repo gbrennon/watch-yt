@@ -100,15 +100,18 @@ EOF
 run_playback_tests() {
     fake_bin=$(mktemp -d)
     log=$(mktemp)
+    yt_log=$(mktemp)
     cat > "$fake_bin/yt-dlp" <<'EOF'
 #!/bin/bash
+printf '%s\n' "$*" >> "$YT_LOG"
 if printf '%s\n' "$@" | grep -q -- '--print'; then
     case "$*" in
         *live-id*) printf 'True\n' ;;
         *) printf 'False\n' ;;
     esac
 elif case " $* " in *' -g '*) true ;; *) false ;; esac; then
-    printf 'https://stream.example/live\n'
+    printf 'https://stream.example/video\n'
+    printf 'https://stream.example/audio\n'
 else
     output=''
     previous=''
@@ -127,16 +130,19 @@ EOF
     workspace=$(mktemp -d)
     queue=$(mktemp)
     printf 'first-id\nlive-id\nlast-id\n' > "$queue"
-    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash -c \
+    PATH="$fake_bin:$PATH" FAKE_LOG="$log" YT_LOG="$yt_log" bash -c \
         'WATCH_YT_NO_MAIN=1 source "$1"; prepare_queue "$2" "$3"; play_queue video' \
         _ "$SCRIPT" "$queue" "$workspace" || fail 'queue playback failed'
     first_line=$(sed -n '1p' "$log")
     second_line=$(sed -n '2p' "$log")
     third_line=$(sed -n '3p' "$log")
     case "$first_line" in *"$workspace/0"*) ;; *) fail 'first item played out of order' ;; esac
-    case "$second_line" in *'https://stream.example/live'*) ;; *) fail 'live item did not play at its position' ;; esac
+    case "$second_line" in *'https://stream.example/video'*) ;; *) fail 'live item did not play at its position' ;; esac
+    case "$second_line" in *'--audio-file=https://stream.example/audio'*) ;; *) fail 'live item did not include audio' ;; esac
     case "$third_line" in *"$workspace/2"*) ;; *) fail 'last item played out of order' ;; esac
-    rm -rf "$fake_bin" "$workspace" "$queue" "$log"
+    grep -- ' -g ' "$yt_log" | grep -q -- 'bestvideo.*bestaudio' \
+        || fail 'live stream was not requested with an audio-capable format'
+    rm -rf "$fake_bin" "$workspace" "$queue" "$log" "$yt_log"
 }
 
 run_inline_cli_tests() {
