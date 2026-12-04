@@ -323,7 +323,7 @@ EOF
         XDG_STATE_HOME="$ENQUEUE_COMMAND_STATE" \
         FAKE_LOG="$ENQUEUE_COMMAND_LOG" FAKE_READY="$ENQUEUE_COMMAND_READY" \
         FAKE_RELEASE="$ENQUEUE_COMMAND_RELEASE" \
-        bash "$SCRIPT" first-id > "$ENQUEUE_COMMAND_OUTPUT" 2>&1 &
+        bash "$SCRIPT" --foreground first-id > "$ENQUEUE_COMMAND_OUTPUT" 2>&1 &
     ENQUEUE_COMMAND_WATCHER_PID=$!
     enqueue_command_wait_for_file "$ENQUEUE_COMMAND_READY" \
         'persistent watcher did not start playback'
@@ -429,7 +429,7 @@ printf '%s\n' "$*" >> "$FAKE_LOG"
 EOF
     chmod +x "$fake_bin/ss" "$fake_bin/yt-dlp" "$fake_bin/mpv"
 
-    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" --inline first-id second-id \
+    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" --foreground --inline first-id second-id \
         || fail 'inline CLI dispatch failed'
     [ "$(wc -l < "$log")" -eq 2 ] || fail 'inline queue did not play all items'
     first_line=$(sed -n '1p' "$log")
@@ -438,12 +438,12 @@ EOF
     case "$second_line" in *'/1.mp4'*) ;; *) fail 'second inline ID played out of order' ;; esac
 
     : > "$log"
-    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" --inline first-id second-id audio \
+    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" --foreground --inline first-id second-id audio \
         || fail 'inline audio dispatch failed'
     grep -q -- '--no-video' "$log" || fail 'inline audio mode was not used'
 
     set +e
-    PATH="$fake_bin:$PATH" bash "$SCRIPT" --inline >/dev/null 2>&1
+    PATH="$fake_bin:$PATH" bash "$SCRIPT" --foreground --inline >/dev/null 2>&1
     status=$?
     set -u
     [ "$status" -eq 2 ] || fail 'empty inline queue returned wrong status'
@@ -478,7 +478,7 @@ printf '%s\n' "$*" >> "$FAKE_LOG"
 EOF
     chmod +x "$fake_bin/ss" "$fake_bin/yt-dlp" "$fake_bin/mpv"
     printf 'first-id\nsecond-id\n' > "$queue"
-    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" "$queue" &
+    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" --foreground "$queue" &
     watcher_pid=$!
     for _ in $(seq 1 100); do
         [ "$(wc -l < "$log")" -eq 2 ] && break
@@ -490,7 +490,7 @@ EOF
     rm -rf "$fake_bin" "$queue" "$log"
 
     set +e
-    bash "$SCRIPT" video invalid-mode >/dev/null 2>&1
+    bash "$SCRIPT" --foreground video invalid-mode >/dev/null 2>&1
     status=$?
     set -u
     [ "$status" -ne 0 ] || fail 'invalid mode was accepted'
@@ -501,13 +501,97 @@ EOF
     ln -s "$(command -v ss)" "$missing_bin/ss"
     ln -s "$(command -v mktemp)" "$missing_bin/mktemp"
     set +e
-    PATH="$missing_bin" /bin/bash "$SCRIPT" test-id >/tmp/watch-yt-missing-cli.log 2>&1
+    PATH="$missing_bin" /bin/bash "$SCRIPT" --foreground test-id >/tmp/watch-yt-missing-cli.log 2>&1
     status=$?
     set -u
     grep -q 'Required command not found: mpv' /tmp/watch-yt-missing-cli.log \
         || fail 'missing CLI was not reported'
     [ "$status" -eq 1 ] || fail 'missing CLI returned wrong status'
     rm -rf "$missing_bin" /tmp/watch-yt-missing-cli.log
+}
+
+run_detach_tests() {
+    fake_bin=$(mktemp -d)
+    state=$(mktemp -d)
+    log=$(mktemp)
+    ready=$(mktemp)
+    release=$(mktemp)
+    launch_log=$(mktemp)
+    cleanup_detach_test() {
+        if [ -n "${watcher_pid:-}" ] && kill -0 "$watcher_pid" 2>/dev/null; then
+            kill "$watcher_pid" 2>/dev/null || true
+        fi
+        rm -rf "$fake_bin" "$state" "$log" "$ready" "$release" "$launch_log"
+    }
+    trap cleanup_detach_test EXIT
+    rm -f "$ready" "$release"
+    cat > "$fake_bin/ss" <<'EOF'
+#!/bin/bash
+printf 'LISTEN 0 0 127.0.0.1:38888\n'
+EOF
+    cat > "$fake_bin/yt-dlp" <<'EOF'
+#!/bin/bash
+if printf '%s\n' "$@" | grep -q -- '--print'; then
+    printf 'False\n'
+    exit 0
+fi
+output=''
+previous=''
+for argument in "$@"; do
+    if [ "$previous" = '-o' ]; then
+        output=$argument
+        break
+    fi
+    previous=$argument
+done
+touch "$output"
+EOF
+    cat > "$fake_bin/mpv" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+if [ ! -f "$FAKE_READY" ]; then
+    printf '%s\n' "$$" > "$FAKE_READY"
+    while [ ! -f "$FAKE_RELEASE" ]; do
+        sleep 0.05
+    done
+fi
+EOF
+    chmod +x "$fake_bin/ss" "$fake_bin/yt-dlp" "$fake_bin/mpv"
+
+    set +e
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        FAKE_LOG="$log" FAKE_READY="$ready" FAKE_RELEASE="$release" \
+        timeout 2 bash "$SCRIPT" --inline first-id > "$launch_log" 2>&1
+    status=$?
+    set -u
+    [ "$status" -eq 0 ] || fail 'default playback did not detach'
+    grep -q 'Started watcher PID' "$launch_log" \
+        || fail 'detached playback did not report its PID'
+    watcher_pid=$(sed -n 's/.*Started watcher PID \([0-9][0-9]*\).*/\1/p' "$launch_log")
+    for _ in $(seq 1 100); do
+        [ -f "$ready" ] && break
+        sleep 0.05
+    done
+    [ -f "$ready" ] || fail 'detached MPV did not start'
+    mpv_pid=$(cat "$ready")
+    kill -0 "$mpv_pid" || fail 'detached MPV exited unexpectedly'
+    touch "$release"
+    for _ in $(seq 1 100); do
+        [ "$(wc -l < "$log")" -ge 1 ] && break
+        sleep 0.05
+    done
+    [ "$(wc -l < "$log")" -eq 1 ] || fail 'detached playback did not finish'
+
+    : > "$log"
+    rm -f "$ready"
+    touch "$release"
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        FAKE_LOG="$log" FAKE_READY="$ready" FAKE_RELEASE="$release" \
+        timeout 2 bash "$SCRIPT" --foreground --inline second-id \
+        > "$launch_log" 2>&1
+    [ "$?" -eq 0 ] || fail 'foreground override failed'
+    [ "$(wc -l < "$log")" -eq 1 ] || fail 'foreground playback did not run'
+    rm -rf "$fake_bin" "$state" "$log" "$ready" "$release" "$launch_log"
 }
 
 case "${1:-all}" in
@@ -518,12 +602,14 @@ case "${1:-all}" in
     inline-cli) run_inline_cli_tests ;;
     playback|cli) "run_${1}_tests" ;;
     enqueue-cli) run_enqueue_command_tests ;;
+    detach) run_detach_tests ;;
     all)
         run_parser_tests
         run_inline_tests
         run_metadata_tests
         run_enqueue_tests
         run_enqueue_command_tests
+        run_detach_tests
         run_inline_cli_tests
         run_prefetch_tests
         run_playback_tests
