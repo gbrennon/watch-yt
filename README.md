@@ -16,6 +16,28 @@ watch-yt VIDEO_ID
 watch-yt VIDEO_ID audio
 ```
 
+## Persistent queue
+
+Start a persistent queue with an initial ID:
+
+```bash
+watch-yt VIDEO_ID
+watch-yt VIDEO_ID audio
+```
+
+While it is playing, enqueue more IDs from another terminal:
+
+```bash
+watch-yt enqueue VIDEO_ID_2 VIDEO_ID_3
+watch-yt enqueue VIDEO_ID audio
+```
+
+Each enqueue command downloads its IDs before appending records containing the
+video IDs and downloaded file paths to the per-user store under
+`${XDG_STATE_HOME:-$HOME/.local/state}/watch-yt`. Failed downloads are skipped.
+The watcher follows the store until Ctrl-C. The enqueue command exits after its
+downloads finish.
+
 ## Watch a queue
 
 Create a file with one video ID per line. Blank lines and lines beginning with
@@ -35,12 +57,26 @@ watch-yt queue.txt
 watch-yt queue.txt audio
 ```
 
+Queue-file playback stays alive at the end of the current file so IDs can be
+appended from another terminal:
+
+```bash
+printf '%s\n' VIDEO_ID >> queue.txt
+```
+
+Append complete, newline-terminated IDs. New entries play after entries already
+queued. Failed metadata or downloads are reported and skipped, and later
+entries continue. Stop follow mode with Ctrl-C.
+
+
 Inline queues require the explicit `--inline` flag:
 
 ```bash
 watch-yt --inline VIDEO_ID_1 VIDEO_ID_2 VIDEO_ID_3
 watch-yt --inline VIDEO_ID_1 VIDEO_ID_2 audio
 ```
+
+Inline queues are one-shot: the process exits after all supplied IDs finish.
 
 Both queue forms use the same sequential playback behavior. Non-livestream
 videos are downloaded before playback starts. Livestreams are

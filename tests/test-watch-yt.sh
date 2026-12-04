@@ -89,12 +89,270 @@ EOF
     queue=$(mktemp)
     printf 'first-id\nlive-id\nfailed-id\nlast-id\n' > "$queue"
     PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash -c \
-        'WATCH_YT_NO_MAIN=1 source "$1"; prepare_queue "$2" "$3"' _ "$SCRIPT" "$queue" "$workspace" \
+        'WATCH_YT_NO_MAIN=1 source "$1"; QUEUE_IDS=(); QUEUE_URLS=(); QUEUE_KINDS=(); QUEUE_PATHS=(); prepare_queue_entry first-id "$2" video 0; prepare_queue_entry live-id "$2" video 1; prepare_queue_entry failed-id "$2" video 2; prepare_queue_entry last-id "$2" video 3' \
+        _ "$SCRIPT" "$workspace" \
         || fail 'prefetch failed unexpectedly'
     grep -q 'first-id' "$log" || fail 'first video was not downloaded'
     grep -q 'last-id' "$log" || fail 'later video was not downloaded'
     ! grep -q 'live-id' "$log" || fail 'livestream was downloaded'
     rm -rf "$fake_bin" "$workspace" "$queue" "$log"
+}
+
+enqueue_wait_for_file() {
+    local path=$1
+    local message=$2
+
+    for _ in $(seq 1 100); do
+        [ -f "$path" ] && return 0
+        sleep 0.05
+    done
+    fail "$message"
+}
+
+enqueue_wait_for_lines() {
+    local expected=$1
+    local message=$2
+
+    for _ in $(seq 1 100); do
+        [ "$(wc -l < "$ENQUEUE_LOG")" -ge "$expected" ] && return 0
+        sleep 0.05
+    done
+    fail "$message"
+}
+
+enqueue_setup_fakes() {
+    cat > "$ENQUEUE_FAKE_BIN/yt-dlp" <<'EOF'
+#!/bin/bash
+if printf '%s\n' "$@" | grep -q -- '--print'; then
+    case "$*" in
+        *failed-id*) printf 'metadata failure\n' >&2; exit 1 ;;
+        *) printf 'False\n' ;;
+    esac
+    exit 0
+fi
+output=''
+previous=''
+for argument in "$@"; do
+    if [ "$previous" = '-o' ]; then
+        output=$argument
+        break
+    fi
+    previous=$argument
+done
+case "$*" in
+    *failed-id*) exit 1 ;;
+esac
+touch "$output"
+EOF
+    cat > "$ENQUEUE_FAKE_BIN/mpv" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+if [ ! -f "$FAKE_READY" ]; then
+    printf '%s\n' "$$" > "$FAKE_READY"
+    while [ ! -f "$FAKE_RELEASE" ]; do
+        sleep 0.05
+    done
+fi
+EOF
+    chmod +x "$ENQUEUE_FAKE_BIN/yt-dlp" "$ENQUEUE_FAKE_BIN/mpv"
+}
+
+enqueue_start_watcher() {
+    PATH="$ENQUEUE_FAKE_BIN:$PATH" FAKE_LOG="$ENQUEUE_LOG" \
+        FAKE_READY="$ENQUEUE_READY" FAKE_RELEASE="$ENQUEUE_RELEASE" \
+        bash -c 'WATCH_YT_NO_MAIN=1 source "$1"; watch_queue "$2" video follow' \
+        _ "$SCRIPT" "$ENQUEUE_QUEUE" > /dev/null 2>"$ENQUEUE_ERROR_LOG" &
+    ENQUEUE_WATCHER_PID=$!
+}
+
+enqueue_stop_watcher() {
+    kill "$ENQUEUE_WATCHER_PID" 2>/dev/null || true
+    wait "$ENQUEUE_WATCHER_PID" 2>/dev/null || true
+}
+
+run_active_enqueue_case() {
+    : > "$ENQUEUE_LOG"
+    rm -f "$ENQUEUE_READY" "$ENQUEUE_RELEASE"
+    : > "$ENQUEUE_QUEUE"
+    printf 'first-id\nsecond-id\n' > "$ENQUEUE_QUEUE"
+    enqueue_start_watcher
+    enqueue_wait_for_file "$ENQUEUE_READY" 'first MPV did not become ready'
+    first_pid=$(cat "$ENQUEUE_READY")
+    kill -0 "$first_pid" || fail 'first MPV exited before enqueue'
+    printf 'appended-id\n' >> "$ENQUEUE_QUEUE"
+    sleep 0.2
+    assert_eq "$(wc -l < "$ENQUEUE_LOG")" 1
+    kill -0 "$first_pid" || fail 'enqueue terminated the active MPV'
+    touch "$ENQUEUE_RELEASE"
+    enqueue_wait_for_lines 3 'appended ID did not play'
+    first_line=$(sed -n '1p' "$ENQUEUE_LOG")
+    second_line=$(sed -n '2p' "$ENQUEUE_LOG")
+    third_line=$(sed -n '3p' "$ENQUEUE_LOG")
+    case "$first_line" in */0.mp4*) ;; *) fail 'initial first item changed order' ;; esac
+    case "$second_line" in */1.mp4*) ;; *) fail 'initial second item changed order' ;; esac
+    case "$third_line" in */2.mp4*) ;; *) fail 'appended item changed order' ;; esac
+    enqueue_stop_watcher
+}
+
+run_failed_enqueue_case() {
+    : > "$ENQUEUE_LOG"
+    rm -f "$ENQUEUE_READY" "$ENQUEUE_RELEASE"
+    : > "$ENQUEUE_ERROR_LOG"
+    : > "$ENQUEUE_QUEUE"
+    printf 'first-id\n' > "$ENQUEUE_QUEUE"
+    enqueue_start_watcher
+    enqueue_wait_for_file "$ENQUEUE_READY" 'failure-path MPV did not become ready'
+    first_pid=$(cat "$ENQUEUE_READY")
+    printf 'failed-id\nvalid-id\n' >> "$ENQUEUE_QUEUE"
+    sleep 0.2
+    kill -0 "$first_pid" || fail 'failed enqueue terminated the active MPV'
+    touch "$ENQUEUE_RELEASE"
+    enqueue_wait_for_lines 2 'valid item after failed enqueue did not play'
+    assert_eq "$(wc -l < "$ENQUEUE_LOG")" 2
+    valid_line=$(sed -n '2p' "$ENQUEUE_LOG")
+    case "$valid_line" in */2.mp4*) ;; *) fail 'valid item after failure changed order' ;; esac
+    grep -q 'Failed to inspect video: failed-id' "$ENQUEUE_ERROR_LOG" \
+        || fail 'failed appended item was not reported'
+    enqueue_stop_watcher
+}
+
+run_enqueue_tests() {
+    ENQUEUE_FAKE_BIN=$(mktemp -d)
+    ENQUEUE_LOG=$(mktemp)
+    ENQUEUE_READY=$(mktemp)
+    ENQUEUE_RELEASE=$(mktemp)
+    ENQUEUE_ERROR_LOG=$(mktemp)
+    ENQUEUE_QUEUE=$(mktemp)
+    trap enqueue_cleanup EXIT
+    rm -f "$ENQUEUE_READY" "$ENQUEUE_RELEASE"
+    enqueue_setup_fakes
+    run_active_enqueue_case
+    run_failed_enqueue_case
+    enqueue_cleanup
+    trap - EXIT
+}
+
+enqueue_cleanup() {
+    if [ -n "${ENQUEUE_WATCHER_PID:-}" ] && \
+        kill -0 "$ENQUEUE_WATCHER_PID" 2>/dev/null; then
+        kill "$ENQUEUE_WATCHER_PID" 2>/dev/null || true
+        wait "$ENQUEUE_WATCHER_PID" 2>/dev/null || true
+    fi
+    rm -rf "${ENQUEUE_FAKE_BIN:-}" "${ENQUEUE_QUEUE:-}" "${ENQUEUE_LOG:-}" \
+        "${ENQUEUE_READY:-}" "${ENQUEUE_RELEASE:-}" "${ENQUEUE_ERROR_LOG:-}"
+}
+
+
+enqueue_command_wait_for_file() {
+    local path=$1
+    local message=$2
+
+    for _ in $(seq 1 100); do
+        [ -f "$path" ] && return 0
+        sleep 0.05
+    done
+    fail "$message"
+}
+
+enqueue_command_wait_for_lines() {
+    local expected=$1
+    local message=$2
+
+    for _ in $(seq 1 100); do
+        [ "$(wc -l < "$ENQUEUE_COMMAND_LOG")" -ge "$expected" ] && return 0
+        sleep 0.05
+    done
+    fail "$message"
+}
+
+enqueue_command_cleanup() {
+    if [ -n "${ENQUEUE_COMMAND_WATCHER_PID:-}" ] && \
+        kill -0 "$ENQUEUE_COMMAND_WATCHER_PID" 2>/dev/null; then
+        kill "$ENQUEUE_COMMAND_WATCHER_PID" 2>/dev/null || true
+        wait "$ENQUEUE_COMMAND_WATCHER_PID" 2>/dev/null || true
+    fi
+    rm -rf "${ENQUEUE_COMMAND_FAKE_BIN:-}" "${ENQUEUE_COMMAND_STATE:-}" \
+        "${ENQUEUE_COMMAND_LOG:-}" "${ENQUEUE_COMMAND_READY:-}" \
+        "${ENQUEUE_COMMAND_RELEASE:-}" "${ENQUEUE_COMMAND_OUTPUT:-}"
+}
+
+run_enqueue_command_tests() {
+    ENQUEUE_COMMAND_FAKE_BIN=$(mktemp -d)
+    ENQUEUE_COMMAND_STATE=$(mktemp -d)
+    ENQUEUE_COMMAND_LOG=$(mktemp)
+    ENQUEUE_COMMAND_READY=$(mktemp)
+    ENQUEUE_COMMAND_RELEASE=$(mktemp)
+    ENQUEUE_COMMAND_OUTPUT=$(mktemp)
+    trap enqueue_command_cleanup EXIT
+    rm -f "$ENQUEUE_COMMAND_READY" "$ENQUEUE_COMMAND_RELEASE"
+    cat > "$ENQUEUE_COMMAND_FAKE_BIN/ss" <<'EOF'
+#!/bin/bash
+printf 'LISTEN 0 0 127.0.0.1:38888\n'
+EOF
+    cat > "$ENQUEUE_COMMAND_FAKE_BIN/yt-dlp" <<'EOF'
+#!/bin/bash
+if printf '%s\n' "$@" | grep -q -- '--print'; then
+    printf 'False\n'
+    exit 0
+fi
+output=''
+previous=''
+for argument in "$@"; do
+    if [ "$previous" = '-o' ]; then
+        output=$argument
+        break
+    fi
+    previous=$argument
+done
+touch "$output"
+EOF
+    cat > "$ENQUEUE_COMMAND_FAKE_BIN/mpv" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+if [ ! -f "$FAKE_READY" ]; then
+    printf '%s\n' "$$" > "$FAKE_READY"
+    while [ ! -f "$FAKE_RELEASE" ]; do
+        sleep 0.05
+    done
+fi
+EOF
+    chmod +x "$ENQUEUE_COMMAND_FAKE_BIN/ss" \
+        "$ENQUEUE_COMMAND_FAKE_BIN/yt-dlp" "$ENQUEUE_COMMAND_FAKE_BIN/mpv"
+
+    PATH="$ENQUEUE_COMMAND_FAKE_BIN:$PATH" \
+        XDG_STATE_HOME="$ENQUEUE_COMMAND_STATE" \
+        FAKE_LOG="$ENQUEUE_COMMAND_LOG" FAKE_READY="$ENQUEUE_COMMAND_READY" \
+        FAKE_RELEASE="$ENQUEUE_COMMAND_RELEASE" \
+        bash "$SCRIPT" first-id > "$ENQUEUE_COMMAND_OUTPUT" 2>&1 &
+    ENQUEUE_COMMAND_WATCHER_PID=$!
+    enqueue_command_wait_for_file "$ENQUEUE_COMMAND_READY" \
+        'persistent watcher did not start playback'
+    first_pid=$(cat "$ENQUEUE_COMMAND_READY")
+    PATH="$ENQUEUE_COMMAND_FAKE_BIN:$PATH" \
+        XDG_STATE_HOME="$ENQUEUE_COMMAND_STATE" \
+        bash "$SCRIPT" enqueue appended-id > "$ENQUEUE_COMMAND_OUTPUT" 2>&1 \
+        || fail 'enqueue subcommand failed'
+    kill -0 "$first_pid" || fail 'enqueue subcommand terminated active MPV'
+    assert_eq "$(wc -l < "$ENQUEUE_COMMAND_LOG")" 1
+    touch "$ENQUEUE_COMMAND_RELEASE"
+    enqueue_command_wait_for_lines 2 \
+        'enqueued ID did not play after the active item'
+    kill "$ENQUEUE_COMMAND_WATCHER_PID" 2>/dev/null || true
+    wait "$ENQUEUE_COMMAND_WATCHER_PID" 2>/dev/null || true
+
+    queue_file="$ENQUEUE_COMMAND_STATE/watch-yt/queue.tsv"
+    [ -f "$queue_file" ] || fail 'persistent queue file was not created'
+    assert_eq "$(wc -l < "$queue_file")" 2
+    first_record=$(sed -n '1p' "$queue_file")
+    second_record=$(sed -n '2p' "$queue_file")
+    case "$first_record" in first-id$'\t'*) ;; *) fail 'first queue record is invalid' ;; esac
+    case "$second_record" in appended-id$'\t'*) ;; *) fail 'appended queue record is invalid' ;; esac
+    [ -f "$(printf '%s\n' "$first_record" | cut -f2)" ] \
+        || fail 'first downloaded path was not persisted'
+    [ -f "$(printf '%s\n' "$second_record" | cut -f2)" ] \
+        || fail 'appended downloaded path was not persisted'
+    enqueue_command_cleanup
+    trap - EXIT
 }
 
 run_playback_tests() {
@@ -127,22 +385,21 @@ EOF
 printf 'mpv %s\n' "$*" >> "$FAKE_LOG"
 EOF
     chmod +x "$fake_bin/yt-dlp" "$fake_bin/mpv"
-    workspace=$(mktemp -d)
     queue=$(mktemp)
     printf 'first-id\nlive-id\nlast-id\n' > "$queue"
     PATH="$fake_bin:$PATH" FAKE_LOG="$log" YT_LOG="$yt_log" bash -c \
-        'WATCH_YT_NO_MAIN=1 source "$1"; prepare_queue "$2" "$3"; play_queue video' \
-        _ "$SCRIPT" "$queue" "$workspace" || fail 'queue playback failed'
+        'WATCH_YT_NO_MAIN=1 source "$1"; watch_queue "$2" video once' \
+        _ "$SCRIPT" "$queue" || fail 'queue playback failed'
     first_line=$(sed -n '1p' "$log")
     second_line=$(sed -n '2p' "$log")
     third_line=$(sed -n '3p' "$log")
-    case "$first_line" in *"$workspace/0"*) ;; *) fail 'first item played out of order' ;; esac
+    case "$first_line" in */0*) ;; *) fail 'first item played out of order' ;; esac
     case "$second_line" in *'https://stream.example/video'*) ;; *) fail 'live item did not play at its position' ;; esac
     case "$second_line" in *'--audio-file=https://stream.example/audio'*) ;; *) fail 'live item did not include audio' ;; esac
-    case "$third_line" in *"$workspace/2"*) ;; *) fail 'last item played out of order' ;; esac
+    case "$third_line" in */2*) ;; *) fail 'last item played out of order' ;; esac
     grep -- ' -g ' "$yt_log" | grep -q -- 'bestvideo.*bestaudio' \
         || fail 'live stream was not requested with an audio-capable format'
-    rm -rf "$fake_bin" "$workspace" "$queue" "$log" "$yt_log"
+    rm -rf "$fake_bin" "$queue" "$log" "$yt_log"
 }
 
 run_inline_cli_tests() {
@@ -221,8 +478,15 @@ printf '%s\n' "$*" >> "$FAKE_LOG"
 EOF
     chmod +x "$fake_bin/ss" "$fake_bin/yt-dlp" "$fake_bin/mpv"
     printf 'first-id\nsecond-id\n' > "$queue"
-    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" "$queue" || fail 'queue CLI dispatch failed'
+    PATH="$fake_bin:$PATH" FAKE_LOG="$log" bash "$SCRIPT" "$queue" &
+    watcher_pid=$!
+    for _ in $(seq 1 100); do
+        [ "$(wc -l < "$log")" -eq 2 ] && break
+        sleep 0.05
+    done
     [ "$(wc -l < "$log")" -eq 2 ] || fail 'queue CLI did not play all items'
+    kill "$watcher_pid" 2>/dev/null || true
+    wait "$watcher_pid" 2>/dev/null || true
     rm -rf "$fake_bin" "$queue" "$log"
 
     set +e
@@ -247,16 +511,19 @@ EOF
 }
 
 case "${1:-all}" in
-    parser) run_parser_tests ;;
+    enqueue) run_enqueue_tests ;;
     inline) run_inline_tests ;;
     metadata) run_metadata_tests ;;
     prefetch) run_prefetch_tests ;;
     inline-cli) run_inline_cli_tests ;;
     playback|cli) "run_${1}_tests" ;;
+    enqueue-cli) run_enqueue_command_tests ;;
     all)
         run_parser_tests
         run_inline_tests
         run_metadata_tests
+        run_enqueue_tests
+        run_enqueue_command_tests
         run_inline_cli_tests
         run_prefetch_tests
         run_playback_tests
