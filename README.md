@@ -47,6 +47,27 @@ video IDs and downloaded file paths to the per-user store under
 The watcher follows the store until Ctrl-C. The enqueue command remains
 synchronous and exits after its downloads finish.
 
+Manage the persistent queue:
+
+```bash
+watch-yt status
+watch-yt pause
+watch-yt unpause
+watch-yt next
+watch-yt stop
+watch-yt resume
+watch-yt clean
+watch-yt clean --all
+```
+
+`status` reports the watcher, current MPV process, and pending records. `pause`
+and `unpause` control the current item. `next` stops the current item and
+advances to the next record. `stop` stops both the watcher and current playback;
+`resume` starts the watcher again from its saved cursor. `clean` removes
+completed records and their downloaded media while preserving unplayed records.
+Use `clean --all` to remove every queue record and downloaded file. Stop the
+watcher before cleaning.
+
 ## Watch a queue
 
 Create a file with one video ID per line. Blank lines and lines beginning with
@@ -96,5 +117,5 @@ videos are downloaded before playback starts. Livestreams are
 started directly when their position in the queue is reached. If a download
 fails, the error is reported and that item is skipped while the remaining queue
 continues. The script checks for required commands before starting:
-`yt-dlp`, `mpv`, `ss`, and `mktemp`. `systemctl` is checked only when the
+`yt-dlp`, `mpv`, `ss`, `mktemp`, and `flock`. `systemctl` is checked only when the
 proxy needs to be started.
