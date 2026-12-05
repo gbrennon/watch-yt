@@ -594,6 +594,166 @@ EOF
     rm -rf "$fake_bin" "$state" "$log" "$ready" "$release" "$launch_log"
 }
 
+control_wait_for_file() {
+    local path=$1
+    local message=$2
+
+    for _ in $(seq 1 100); do
+        [ -f "$path" ] && return 0
+        sleep 0.05
+    done
+    fail "$message"
+}
+
+control_wait_for_lines() {
+    local log=$1
+    local expected=$2
+    local message=$3
+
+    for _ in $(seq 1 100); do
+        [ "$(wc -l < "$log")" -ge "$expected" ] && return 0
+        sleep 0.05
+    done
+    fail "$message"
+}
+
+control_wait_for_stopped() {
+    local pid=$1
+
+    for _ in $(seq 1 100); do
+        ps -o stat= -p "$pid" | grep -q 'T' && return 0
+        sleep 0.05
+    done
+    fail 'pause did not stop MPV'
+}
+
+control_wait_for_running() {
+    local pid=$1
+
+    for _ in $(seq 1 100); do
+        if ! ps -o stat= -p "$pid" | grep -q 'T'; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    fail 'unpause did not resume MPV'
+}
+
+run_control_tests() {
+    fake_bin=$(mktemp -d)
+    state=$(mktemp -d)
+    log=$(mktemp)
+    release=$(mktemp)
+    mpv_pid_file=$(mktemp)
+    store="$state/watch-yt"
+    first="$store/downloads/first.mp4"
+    second="$store/downloads/second.mp4"
+    watcher_pid=''
+    cleanup_control_test() {
+        if [ -n "$watcher_pid" ] && kill -0 "$watcher_pid" 2>/dev/null; then
+            kill "$watcher_pid" 2>/dev/null || true
+        fi
+        if [ -f "$mpv_pid_file" ]; then
+            kill "$(cat "$mpv_pid_file")" 2>/dev/null || true
+        fi
+        rm -rf "$fake_bin" "$state" "$log" "$release" "$mpv_pid_file"
+    }
+    trap cleanup_control_test EXIT
+    mkdir -p "$store/downloads"
+    touch "$first" "$second"
+    printf 'first-id\t%s\tfile\tvideo\nsecond-id\t%s\tfile\tvideo\n' \
+        "$first" "$second" > "$store/queue.tsv"
+    first_offset=$(sed -n '1p' "$store/queue.tsv" | wc -c)
+    printf '%s\n' "$first_offset" > "$store/cursor"
+    cat > "$fake_bin/ss" <<'EOF'
+#!/bin/bash
+printf 'LISTEN 0 0 127.0.0.1:38888\n'
+EOF
+    cat > "$fake_bin/yt-dlp" <<'EOF'
+#!/bin/bash
+if printf '%s\n' "$@" | grep -q -- '--print'; then
+    printf 'False\n'
+    exit 0
+fi
+output=''
+previous=''
+for argument in "$@"; do
+    if [ "$previous" = '-o' ]; then
+        output=$argument
+        break
+    fi
+    previous=$argument
+done
+touch "$output"
+EOF
+    cat > "$fake_bin/mpv" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+printf '%s\n' "$$" > "$FAKE_MPV_PID"
+while [ ! -f "$FAKE_RELEASE" ]; do
+    sleep 0.05
+done
+EOF
+    chmod +x "$fake_bin/ss" "$fake_bin/yt-dlp" "$fake_bin/mpv"
+
+    touch "$release"
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        FAKE_LOG="$log" FAKE_RELEASE="$release" FAKE_MPV_PID="$mpv_pid_file" \
+        timeout 2 bash "$SCRIPT" --foreground clean || fail 'clean command failed'
+    [ ! -f "$first" ] || fail 'clean retained completed media'
+    [ -f "$second" ] || fail 'clean removed unplayed media'
+    assert_eq "$(wc -l < "$store/queue.tsv")" 1
+    assert_eq "$(cat "$store/cursor")" 0
+
+    mkdir -p "$store/downloads"
+    touch "$first"
+    printf 'first-id\t%s\tfile\tvideo\nsecond-id\t%s\tfile\tvideo\n' \
+        "$first" "$second" > "$store/queue.tsv"
+    : > "$log"
+    rm -f "$release"
+    printf '0\n' > "$store/cursor"
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        FAKE_LOG="$log" FAKE_RELEASE="$release" FAKE_MPV_PID="$mpv_pid_file" \
+        bash "$SCRIPT" --foreground resume > /dev/null 2>&1 &
+    watcher_pid=$!
+    control_wait_for_file "$mpv_pid_file" 'resume did not start MPV'
+    control_wait_for_lines "$log" 1 'resume did not play first item'
+    status_output=$(PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        bash "$SCRIPT" status) || fail 'status command failed'
+    printf '%s\n' "$status_output" | grep -q 'Watcher: running' \
+        || fail 'status did not report running watcher'
+    set +e
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        bash "$SCRIPT" resume > /tmp/watch-yt-resume-error.log 2>&1
+    status=$?
+    set -u
+    [ "$status" -ne 0 ] || fail 'duplicate resume was accepted'
+    grep -q 'already running' /tmp/watch-yt-resume-error.log \
+        || fail 'duplicate resume error was unclear'
+    rm -f /tmp/watch-yt-resume-error.log
+
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        bash "$SCRIPT" next || fail 'next command failed'
+    control_wait_for_lines "$log" 2 'next did not advance to second item'
+    current_mpv=$(cat "$mpv_pid_file")
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        bash "$SCRIPT" pause || fail 'pause command failed'
+    control_wait_for_stopped "$current_mpv"
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        bash "$SCRIPT" unpause || fail 'unpause command failed'
+    control_wait_for_running "$current_mpv"
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" \
+        bash "$SCRIPT" stop || fail 'stop command failed'
+    for _ in $(seq 1 100); do
+        ! kill -0 "$watcher_pid" 2>/dev/null && break
+        sleep 0.05
+    done
+    ! kill -0 "$watcher_pid" 2>/dev/null || fail 'stop left watcher running'
+    rm -f /tmp/watch-yt-resume-error.log
+    cleanup_control_test
+    trap - EXIT
+}
+
 case "${1:-all}" in
     enqueue) run_enqueue_tests ;;
     inline) run_inline_tests ;;
@@ -603,6 +763,7 @@ case "${1:-all}" in
     playback|cli) "run_${1}_tests" ;;
     enqueue-cli) run_enqueue_command_tests ;;
     detach) run_detach_tests ;;
+    control) run_control_tests ;;
     all)
         run_parser_tests
         run_inline_tests
@@ -610,6 +771,7 @@ case "${1:-all}" in
         run_enqueue_tests
         run_enqueue_command_tests
         run_detach_tests
+        run_control_tests
         run_inline_cli_tests
         run_prefetch_tests
         run_playback_tests
