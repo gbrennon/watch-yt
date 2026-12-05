@@ -7,6 +7,10 @@ Usage: watch-yt [--foreground] VIDEO_ID [video|audio]
        watch-yt [--foreground] QUEUE_FILE [video|audio]
        watch-yt enqueue VIDEO_ID... [video|audio]
        watch-yt [--foreground] --inline VIDEO_ID [VIDEO_ID ...] [video|audio]
+       watch-yt resume
+       watch-yt status
+       watch-yt pause|unpause|next|stop
+       watch-yt clean [--all]
        watch-yt help
 
 Arguments:
@@ -15,6 +19,15 @@ Arguments:
   --inline    Read video IDs from the remaining arguments.
   --foreground Run playback synchronously in the current terminal.
   enqueue    Download IDs and append them to the persistent queue.
+  resume     Resume the persistent queue watcher.
+  status     Show watcher, playback, and queue status.
+  pause      Pause the current MPV process.
+  unpause    Resume the current MPV process.
+  next       Stop the current item and advance the queue.
+  stop       Stop the watcher and current playback.
+  clean      Remove completed queue records and media.
+  clean --all
+              Remove all queue records and downloaded media.
   video       Play video (default).
   audio       Play audio only.
 
@@ -23,10 +36,11 @@ downloaded path. Playback detaches by default and prints its PID and log path.
 Use `--foreground` when the caller must wait for playback. Start one with
 `watch-yt VIDEO_ID`; enqueue more IDs from another terminal:
   watch-yt enqueue VIDEO_ID...
-Each ID is downloaded before it is added. Failed downloads are reported and
-skipped. The watcher follows the persistent queue until Ctrl-C. Explicit queue
-files still ignore blank lines and lines beginning with '#'. Inline queues
-remain one-shot and exit after their available IDs finish.
+Use `status`, `pause`, `unpause`, `next`, `stop`, `resume`, and `clean` to
+manage the persistent queue. Failed downloads are reported and skipped. The
+watcher follows the persistent queue until Ctrl-C. Explicit queue files still
+ignore blank lines and lines beginning with '#'. Inline queues remain one-shot
+and exit after their available IDs finish.
 
 Help:
   -h, --help, help  Show this help message.
@@ -51,7 +65,7 @@ require_cli() {
 require_runtime_clis() {
     local cli
 
-    for cli in yt-dlp mpv ss mktemp; do
+    for cli in yt-dlp mpv ss mktemp flock; do
         require_cli "$cli" || return 1
     done
 }
@@ -62,6 +76,21 @@ start_proxy() {
         echo 'Starting tinyproxy...'
         systemctl start tinyproxy
         sleep 1
+    fi
+}
+
+run_mpv() {
+    local pid_file=${CURRENT_MPV_PID_FILE:-}
+    local mpv_pid
+
+    if [ -n "$pid_file" ]; then
+        mpv "$@" 2>/dev/null &
+        mpv_pid=$!
+        printf '%s\n' "$mpv_pid" > "$pid_file"
+        wait "$mpv_pid" || true
+        rm -f "$pid_file"
+    else
+        mpv "$@" 2>/dev/null || true
     fi
 }
 
@@ -80,7 +109,7 @@ watch_audio() {
     fi
 
     echo 'Starting MPV audio...'
-    mpv --really-quiet --no-video "$stream_url" --audio-channels=2 2>/dev/null
+    run_mpv --really-quiet --no-video "$stream_url" --audio-channels=2
 }
 
 watch_video() {
@@ -105,10 +134,10 @@ watch_video() {
 
         echo 'Starting MPV video...'
         if [ "${#stream_urls[@]}" -gt 1 ]; then
-            mpv --really-quiet --audio-file="${stream_urls[1]}" \
-                "${stream_urls[0]}" 2>/dev/null
+            run_mpv --really-quiet --audio-file="${stream_urls[1]}" \
+                "${stream_urls[0]}"
         else
-            mpv --really-quiet "${stream_urls[0]}" 2>/dev/null
+            run_mpv --really-quiet "${stream_urls[0]}"
         fi
         return
     fi
@@ -125,7 +154,7 @@ watch_video() {
     fi
 
     echo 'Starting MPV video...'
-    mpv --really-quiet "$video_file" 2>/dev/null
+    run_mpv --really-quiet "$video_file"
 }
 
 parse_inline_arguments() {
@@ -223,6 +252,44 @@ persistent_store_init() {
     fi
 }
 
+persistent_acquire_lock() {
+    local store_dir=$1
+    local lock_fd
+
+    exec {lock_fd}>"$store_dir/queue.lock" || return 1
+    if ! flock -n "$lock_fd"; then
+        exec {lock_fd}>&-
+        echo 'Queue is busy; try again later.' >&2
+        return 1
+    fi
+    QUEUE_LOCK_FD=$lock_fd
+}
+
+persistent_release_lock() {
+    if [ -n "${QUEUE_LOCK_FD:-}" ]; then
+        flock -u "$QUEUE_LOCK_FD" || true
+        exec {QUEUE_LOCK_FD}>&-
+        QUEUE_LOCK_FD=
+    fi
+}
+
+persistent_read_pid() {
+    local pid_file=$1
+    local pid
+
+    [ -r "$pid_file" ] || return 1
+    read -r pid < "$pid_file" || return 1
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    printf '%s\n' "$pid"
+}
+
+persistent_watcher_is_running() {
+    persistent_read_pid "$(persistent_store_dir)/watcher.pid" >/dev/null
+}
+
 persistent_queue_record() {
     local id=$1
     local store_dir=$2
@@ -278,11 +345,16 @@ run_enqueue_command() {
         rm -f "$ids_file"
         return 1
     fi
+    if ! persistent_acquire_lock "$store_dir"; then
+        rm -f "$ids_file"
+        return 1
+    fi
     while IFS= read -r id; do
         if ! persistent_queue_record "$id" "$store_dir" "$mode"; then
             status=1
         fi
     done < "$ids_file"
+    persistent_release_lock
     rm -f "$ids_file"
     return "$status"
 }
@@ -378,19 +450,22 @@ persistent_drain_queue() {
         fi
     done
 }
-
 persistent_play_queue() {
     local mode=$1
     local queue_fd=$2
     local cursor_file=$3
     local follow_mode=$4
+    local current_file=$5
     local index=0
 
     while :; do
         if [ "$index" -lt "${#QUEUE_IDS[@]}" ]; then
+            printf '%s\t%s\n' "${QUEUE_IDS[$index]}" \
+                "${QUEUE_PATHS[$index]}" > "$current_file"
             play_queue_item "$index" "${QUEUE_MODES[$index]}"
             persistent_write_cursor "$cursor_file" \
                 "${QUEUE_CURSOR_OFFSETS[$index]}"
+            rm -f "$current_file"
             index=$((index + 1))
             persistent_drain_queue "$queue_fd" "$cursor_file"
             continue
@@ -409,11 +484,16 @@ persistent_watch_queue() {
     local follow_mode=$3
     local queue_file="$store_dir/queue.tsv"
     local cursor_file="$store_dir/cursor"
+    local watcher_pid_file="$store_dir/watcher.pid"
+    local mpv_pid_file="$store_dir/mpv.pid"
+    local current_file="$store_dir/current"
     local queue_fd
     local cursor
     local queue_size
 
     persistent_store_init "$store_dir" || return 1
+    printf '%s\n' "$$" > "$watcher_pid_file"
+    CURRENT_MPV_PID_FILE=$mpv_pid_file
     cursor=$(persistent_read_cursor "$cursor_file")
     queue_size=$(wc -c < "$queue_file")
     if [ "$cursor" -gt "$queue_size" ]; then
@@ -426,6 +506,8 @@ persistent_watch_queue() {
 
     cleanup_persistent_queue() {
         exec {queue_fd}<&- 2>/dev/null || true
+        rm -f "$watcher_pid_file" "$mpv_pid_file" "$current_file"
+        CURRENT_MPV_PID_FILE=
     }
     trap 'cleanup_persistent_queue; exit 130' INT TERM
     trap cleanup_persistent_queue EXIT
@@ -439,7 +521,8 @@ persistent_watch_queue() {
     QUEUE_PENDING_BYTES=0
     PERSISTENT_NEXT_OFFSET=$cursor
     persistent_drain_queue "$queue_fd" "$cursor_file"
-    persistent_play_queue "$mode" "$queue_fd" "$cursor_file" "$follow_mode"
+    persistent_play_queue "$mode" "$queue_fd" "$cursor_file" "$follow_mode" \
+        "$current_file"
     trap - INT TERM EXIT
     cleanup_persistent_queue
 }
@@ -521,10 +604,10 @@ play_queue_item() {
 
     if [ "$mode" = audio ]; then
         echo "Starting MPV audio..."
-        mpv --really-quiet --no-video "$path" --audio-channels=2 2>/dev/null || true
+        run_mpv --really-quiet --no-video "$path" --audio-channels=2
     else
         echo 'Starting MPV video...'
-        mpv --really-quiet "$path" 2>/dev/null || true
+        run_mpv --really-quiet "$path"
     fi
 }
 
@@ -591,6 +674,180 @@ watch_queue() {
     cleanup_queue
 }
 
+persistent_current_mpv_pid() {
+    persistent_read_pid "$(persistent_store_dir)/mpv.pid"
+}
+
+persistent_control_signal() {
+    local signal=$1
+    local action=$2
+    local pid
+
+    pid=$(persistent_current_mpv_pid) || {
+        echo "No active MPV process to $action." >&2
+        return 1
+    }
+    kill "-$signal" "$pid" || {
+        echo "Unable to $action MPV process $pid." >&2
+        return 1
+    }
+}
+
+persistent_next() {
+    persistent_control_signal CONT advance || return 1
+    persistent_control_signal TERM advance
+}
+
+persistent_stop() {
+    local store_dir
+    local watcher_pid=''
+    local mpv_pid=''
+
+    store_dir=$(persistent_store_dir)
+    watcher_pid=$(persistent_read_pid "$store_dir/watcher.pid") || true
+    mpv_pid=$(persistent_read_pid "$store_dir/mpv.pid") || true
+    if [ -z "$watcher_pid" ] && [ -z "$mpv_pid" ]; then
+        echo 'Watcher is already stopped.'
+        return 0
+    fi
+    [ -n "$watcher_pid" ] && kill -TERM "$watcher_pid" 2>/dev/null || true
+    [ -n "$mpv_pid" ] && kill -CONT "$mpv_pid" 2>/dev/null || true
+    [ -n "$mpv_pid" ] && kill -TERM "$mpv_pid" 2>/dev/null || true
+}
+
+persistent_resume() {
+    local store_dir=$1
+
+    if persistent_watcher_is_running; then
+        echo 'Watcher is already running.' >&2
+        return 1
+    fi
+    if ! require_runtime_clis; then
+        return 1
+    fi
+    start_proxy || return 1
+    persistent_watch_queue "$store_dir" video follow
+}
+
+persistent_clean() {
+    local store_dir
+    local queue_file
+    local cursor_file
+    local cursor
+    local temporary
+    local clean_all=${1:-}
+
+    store_dir=$(persistent_store_dir)
+    if persistent_watcher_is_running || persistent_current_mpv_pid >/dev/null; then
+        echo 'Stop the watcher before cleaning the queue.' >&2
+        return 1
+    fi
+    persistent_store_init "$store_dir" || return 1
+    persistent_acquire_lock "$store_dir" || return 1
+    queue_file="$store_dir/queue.tsv"
+    cursor_file="$store_dir/cursor"
+    if [ "$clean_all" = --all ]; then
+        find "$store_dir/downloads" -type f -delete
+        : > "$queue_file"
+    else
+        cursor=$(persistent_read_cursor "$cursor_file")
+        if [ "$cursor" -gt 0 ]; then
+            head -c "$cursor" "$queue_file" |
+                while IFS=$'\t' read -r _ path _ _; do
+                    [ -n "$path" ] && rm -f "$path"
+                done
+        fi
+        temporary=$(mktemp "${queue_file}.XXXXXX") || {
+            persistent_release_lock
+            return 1
+        }
+        tail -c +"$((cursor + 1))" "$queue_file" > "$temporary"
+        mv -f "$temporary" "$queue_file"
+    fi
+    persistent_write_cursor "$cursor_file" 0
+    persistent_release_lock
+}
+
+persistent_status() {
+    local store_dir
+    local watcher_pid=''
+    local mpv_pid=''
+    local current=''
+    local total=0
+    local cursor=0
+    local queue_size=0
+    local pending=0
+    local playback_state=idle
+
+    store_dir=$(persistent_store_dir)
+    persistent_store_init "$store_dir" || return 1
+    watcher_pid=$(persistent_read_pid "$store_dir/watcher.pid") || true
+    mpv_pid=$(persistent_read_pid "$store_dir/mpv.pid") || true
+    if [ -n "$watcher_pid" ]; then
+        printf 'Watcher: running (PID %s)\n' "$watcher_pid"
+    else
+        echo 'Watcher: stopped'
+    fi
+    if [ -n "$mpv_pid" ]; then
+        case "$(ps -o stat= -p "$mpv_pid" 2>/dev/null)" in
+            *T*) playback_state=paused ;;
+            *) playback_state=playing ;;
+        esac
+        printf 'MPV: %s (PID %s)\n' "$playback_state" "$mpv_pid"
+    else
+        echo 'MPV: idle'
+    fi
+    if [ -r "$store_dir/current" ]; then
+        IFS=$'\t' read -r current _ < "$store_dir/current" || true
+        [ -n "$current" ] && printf 'Current: %s\n' "$current"
+    fi
+    total=$(wc -l < "$store_dir/queue.tsv")
+    cursor=$(persistent_read_cursor "$store_dir/cursor")
+    queue_size=$(wc -c < "$store_dir/queue.tsv")
+    if [ "$cursor" -lt "$queue_size" ]; then
+        pending=$(tail -c +"$((cursor + 1))" "$store_dir/queue.tsv" | wc -l)
+    fi
+    printf 'Queue: %s records, %s pending\n' "$total" "$pending"
+}
+
+persistent_resume_detached() {
+    local store_dir
+    local resume_lock
+    local child_pid
+    local attempt
+
+    store_dir=$(persistent_store_dir)
+    resume_lock="$store_dir/resume.lock"
+    mkdir -p "$store_dir" || return 1
+    exec {resume_lock_fd}>"$resume_lock" || return 1
+    if ! flock -n "$resume_lock_fd"; then
+        exec {resume_lock_fd}>&-
+        echo 'Watcher startup is already in progress.' >&2
+        return 1
+    fi
+    if persistent_watcher_is_running; then
+        flock -u "$resume_lock_fd"
+        exec {resume_lock_fd}>&-
+        echo 'Watcher is already running.' >&2
+        return 1
+    fi
+    detach_playback resume || {
+        flock -u "$resume_lock_fd"
+        exec {resume_lock_fd}>&-
+        return 1
+    }
+    child_pid=$DETACHED_PID
+    for attempt in $(seq 1 100); do
+        persistent_watcher_is_running && break
+        kill -0 "$child_pid" 2>/dev/null || break
+        sleep 0.01
+    done
+    flock -u "$resume_lock_fd"
+    exec {resume_lock_fd}>&-
+}
+
+DETACHED_PID=
+
 detach_playback() {
     local log_dir
     local log_file
@@ -604,6 +861,7 @@ detach_playback() {
     log_file=$(mktemp "$log_dir/watcher-XXXXXX.log") || return 1
     nohup "$0" --foreground "$@" > "$log_file" 2>&1 < /dev/null &
     pid=$!
+    DETACHED_PID=$pid
     printf 'Started watcher PID %s\nLog: %s\n' "$pid" "$log_file"
 }
 
@@ -629,6 +887,62 @@ main() {
         enqueue)
             shift
             run_enqueue_command "$@"
+            return $?
+            ;;
+        resume)
+            if [ "$#" -ne 1 ]; then
+                fail_usage 'resume does not accept arguments'
+                return $?
+            fi
+            if [ "$foreground" -eq 0 ]; then
+                persistent_resume_detached
+                return $?
+            fi
+            persistent_resume "$(persistent_store_dir)"
+            return $?
+            ;;
+        status)
+            if [ "$#" -ne 1 ]; then
+                fail_usage 'status does not accept arguments'
+                return $?
+            fi
+            persistent_status
+            return $?
+            ;;
+        pause|unpause)
+            if [ "$#" -ne 1 ]; then
+                fail_usage "$1 does not accept arguments"
+                return $?
+            fi
+            if [ "$1" = pause ]; then
+                persistent_control_signal STOP pause
+            else
+                persistent_control_signal CONT unpause
+            fi
+            return $?
+            ;;
+        next)
+            if [ "$#" -ne 1 ]; then
+                fail_usage 'next does not accept arguments'
+                return $?
+            fi
+            persistent_next
+            return $?
+            ;;
+        stop)
+            if [ "$#" -ne 1 ]; then
+                fail_usage 'stop does not accept arguments'
+                return $?
+            fi
+            persistent_stop
+            return $?
+            ;;
+        clean)
+            if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != --all ]; }; then
+                fail_usage 'clean accepts only --all'
+                return $?
+            fi
+            persistent_clean "${2:-}"
             return $?
             ;;
         --inline)
@@ -706,9 +1020,14 @@ main() {
     if ! persistent_store_init "$store_dir"; then
         return 1
     fi
-    if ! persistent_queue_record "$video_id" "$store_dir" "$mode"; then
+    if ! persistent_acquire_lock "$store_dir"; then
         return 1
     fi
+    if ! persistent_queue_record "$video_id" "$store_dir" "$mode"; then
+        persistent_release_lock
+        return 1
+    fi
+    persistent_release_lock
     persistent_watch_queue "$store_dir" "$mode" follow
 }
 
