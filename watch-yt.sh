@@ -14,7 +14,7 @@ Arguments:
   QUEUE_FILE  File containing one YouTube video ID per line.
   --inline    Read video IDs from the remaining arguments.
   --foreground Run playback synchronously in the current terminal.
-  enqueue    Download IDs and append them to the persistent queue.
+  enqueue    Download IDs, append them, and start the watcher if needed.
   video       Play video (default).
   audio       Play audio only.
 
@@ -283,8 +283,111 @@ run_enqueue_command() {
             status=1
         fi
     done < "$ids_file"
+    if ! start_persistent_watcher "$store_dir" "$mode"; then
+        status=1
+    fi
     rm -f "$ids_file"
     return "$status"
+}
+
+persistent_watcher_pid_file() {
+    local store_dir=$1
+
+    printf '%s/watcher.pid\n' "$store_dir"
+}
+
+persistent_watcher_is_running() {
+    local store_dir=$1
+    local pid_file
+    local pid
+
+    pid_file=$(persistent_watcher_pid_file "$store_dir")
+    if [ ! -r "$pid_file" ]; then
+        return 1
+    fi
+    IFS= read -r pid < "$pid_file" || true
+    case "$pid" in
+        ''|*[!0-9]*) rm -f "$pid_file"; return 1 ;;
+    esac
+    if kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$pid_file"
+    return 1
+}
+
+persistent_watcher_register() {
+    local store_dir=$1
+    local pid_file
+    local existing_pid=''
+
+    pid_file=$(persistent_watcher_pid_file "$store_dir")
+    if [ -r "$pid_file" ]; then
+        IFS= read -r existing_pid < "$pid_file" || true
+    fi
+    if [ -z "$existing_pid" ] || [ "$existing_pid" = "$$" ] || \
+        ! kill -0 "$existing_pid" 2>/dev/null; then
+        printf '%s\n' "$$" > "$pid_file"
+    fi
+}
+
+persistent_watcher_cleanup() {
+    local store_dir=$1
+    local pid_file
+    local pid=''
+
+    pid_file=$(persistent_watcher_pid_file "$store_dir")
+    if [ -r "$pid_file" ]; then
+        IFS= read -r pid < "$pid_file" || true
+        if [ "$pid" = "$$" ]; then
+            rm -f "$pid_file"
+        fi
+    fi
+}
+
+start_persistent_watcher() {
+    local store_dir=$1
+    local mode=$2
+    local log_dir
+    local log_file
+    local pid_file
+    local pid
+    local lock_dir="$store_dir/watcher.lock"
+    local lock_owner=''
+    local script=${WATCH_YT_SCRIPT:-${BASH_SOURCE[0]}}
+
+    persistent_watcher_is_running "$store_dir" && return 0
+    if ! mkdir "$lock_dir" 2>/dev/null; then
+        if [ -r "$lock_dir/pid" ]; then
+            IFS= read -r lock_owner < "$lock_dir/pid" || true
+        fi
+        if [ -n "$lock_owner" ] && kill -0 "$lock_owner" 2>/dev/null; then
+            for _ in $(seq 1 20); do
+                persistent_watcher_is_running "$store_dir" && return 0
+                sleep 0.05
+            done
+            return 1
+        fi
+        rm -rf "$lock_dir"
+        mkdir "$lock_dir" || return 1
+    fi
+    printf '%s\n' "$$" > "$lock_dir/pid"
+    log_dir="$store_dir/logs"
+    if ! mkdir -p "$log_dir"; then
+        rm -rf "$lock_dir"
+        return 1
+    fi
+    if ! log_file=$(mktemp "$log_dir/watcher-XXXXXX.log"); then
+        rm -rf "$lock_dir"
+        return 1
+    fi
+    pid_file=$(persistent_watcher_pid_file "$store_dir")
+    nohup bash "$script" --persistent-watch "$store_dir" "$mode" \
+        > "$log_file" 2>&1 < /dev/null &
+    pid=$!
+    printf '%s\n' "$pid" > "$pid_file"
+    rm -rf "$lock_dir"
+    printf 'Started persistent watcher PID %s\nLog: %s\n' "$pid" "$log_file"
 }
 
 persistent_read_cursor() {
@@ -414,6 +517,7 @@ persistent_watch_queue() {
     local queue_size
 
     persistent_store_init "$store_dir" || return 1
+    persistent_watcher_register "$store_dir"
     cursor=$(persistent_read_cursor "$cursor_file")
     queue_size=$(wc -c < "$queue_file")
     if [ "$cursor" -gt "$queue_size" ]; then
@@ -427,8 +531,12 @@ persistent_watch_queue() {
     cleanup_persistent_queue() {
         exec {queue_fd}<&- 2>/dev/null || true
     }
-    trap 'cleanup_persistent_queue; exit 130' INT TERM
-    trap cleanup_persistent_queue EXIT
+    cleanup_persistent_watcher_queue() {
+        cleanup_persistent_queue
+        persistent_watcher_cleanup "$store_dir"
+    }
+    trap 'cleanup_persistent_watcher_queue; exit 130' INT TERM
+    trap cleanup_persistent_watcher_queue EXIT
     QUEUE_IDS=()
     QUEUE_URLS=()
     QUEUE_KINDS=()
@@ -441,7 +549,7 @@ persistent_watch_queue() {
     persistent_drain_queue "$queue_fd" "$cursor_file"
     persistent_play_queue "$mode" "$queue_fd" "$cursor_file" "$follow_mode"
     trap - INT TERM EXIT
-    cleanup_persistent_queue
+    cleanup_persistent_watcher_queue
 }
 
 prepare_queue_entry() {
@@ -626,6 +734,15 @@ main() {
     fi
 
     case "$1" in
+        --persistent-watch)
+            shift
+            if [ "$#" -ne 2 ]; then
+                fail_usage 'Invalid persistent watcher arguments'
+                return $?
+            fi
+            persistent_watch_queue "$1" "$2" follow
+            return $?
+            ;;
         enqueue)
             shift
             run_enqueue_command "$@"
