@@ -44,8 +44,10 @@ watch-yt enqueue VIDEO_ID audio
 Each enqueue command downloads its IDs before appending records containing the
 video IDs and downloaded file paths to the per-user store under
 `${XDG_STATE_HOME:-$HOME/.local/state}/watch-yt`. Failed downloads are skipped.
-The watcher follows the store until Ctrl-C. The enqueue command remains
-synchronous and exits after its downloads finish.
+If the persistent watcher is not running, enqueue starts it automatically. This
+also makes enqueue work after a reboot without manually starting a watcher. The
+watcher follows the store until Ctrl-C. The enqueue command remains synchronous
+and exits after its downloads finish.
 
 ## Watch a queue
 
