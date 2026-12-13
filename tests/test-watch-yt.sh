@@ -276,6 +276,73 @@ enqueue_command_cleanup() {
         "${ENQUEUE_COMMAND_RELEASE:-}" "${ENQUEUE_COMMAND_OUTPUT:-}"
 }
 
+run_enqueue_restart_tests() {
+    fake_bin=$(mktemp -d)
+    state=$(mktemp -d)
+    log=$(mktemp)
+    output=$(mktemp)
+    cleanup_enqueue_restart_test() {
+        if [ -f "$state/watch-yt/watcher.pid" ]; then
+            watcher_pid=$(cat "$state/watch-yt/watcher.pid")
+            kill "$watcher_pid" 2>/dev/null || true
+            wait "$watcher_pid" 2>/dev/null || true
+        fi
+        rm -rf "$fake_bin" "$state" "$log" "$output"
+    }
+    trap cleanup_enqueue_restart_test EXIT
+    cat > "$fake_bin/ss" <<'EOF'
+#!/bin/bash
+printf 'LISTEN 0 0 127.0.0.1:38888\n'
+EOF
+    cat > "$fake_bin/yt-dlp" <<'EOF'
+#!/bin/bash
+if printf '%s\n' "$@" | grep -q -- '--print'; then
+    printf 'False\n'
+    exit 0
+fi
+output=''
+previous=''
+for argument in "$@"; do
+    if [ "$previous" = '-o' ]; then output=$argument; break; fi
+    previous=$argument
+done
+touch "$output"
+EOF
+    cat > "$fake_bin/mpv" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+EOF
+    chmod +x "$fake_bin/ss" "$fake_bin/yt-dlp" "$fake_bin/mpv"
+
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" FAKE_LOG="$log" \
+        bash "$SCRIPT" enqueue first-id > "$output" 2>&1 \
+        || fail 'enqueue after restart failed'
+    for _ in $(seq 1 100); do
+        [ "$(wc -l < "$log")" -ge 1 ] && break
+        sleep 0.05
+    done
+    [ "$(wc -l < "$log")" -eq 1 ] \
+        || fail 'enqueue after restart did not start the watcher'
+    [ -f "$state/watch-yt/watcher.pid" ] \
+        || fail 'watcher PID file was not created'
+    first_pid=$(cat "$state/watch-yt/watcher.pid")
+    kill -0 "$first_pid" || fail 'watcher exited after enqueue'
+
+    PATH="$fake_bin:$PATH" XDG_STATE_HOME="$state" FAKE_LOG="$log" \
+        bash "$SCRIPT" enqueue second-id > "$output" 2>&1 \
+        || fail 'second enqueue failed'
+    second_pid=$(cat "$state/watch-yt/watcher.pid")
+    assert_eq "$second_pid" "$first_pid"
+    for _ in $(seq 1 100); do
+        [ "$(wc -l < "$log")" -ge 2 ] && break
+        sleep 0.05
+    done
+    [ "$(wc -l < "$log")" -eq 2 ] \
+        || fail 'active watcher did not play the second enqueue'
+    cleanup_enqueue_restart_test
+    trap - EXIT
+}
+
 run_enqueue_command_tests() {
     ENQUEUE_COMMAND_FAKE_BIN=$(mktemp -d)
     ENQUEUE_COMMAND_STATE=$(mktemp -d)
@@ -602,12 +669,14 @@ case "${1:-all}" in
     inline-cli) run_inline_cli_tests ;;
     playback|cli) "run_${1}_tests" ;;
     enqueue-cli) run_enqueue_command_tests ;;
+    enqueue-restart) run_enqueue_restart_tests ;;
     detach) run_detach_tests ;;
     all)
         run_parser_tests
         run_inline_tests
         run_metadata_tests
         run_enqueue_tests
+        run_enqueue_restart_tests
         run_enqueue_command_tests
         run_detach_tests
         run_inline_cli_tests
